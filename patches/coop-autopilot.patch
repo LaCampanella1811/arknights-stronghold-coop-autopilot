@@ -1,0 +1,826 @@
+# 参考补丁：相对上游 bluenight258/arknights-stronghold-ai v8.3.1 (2.8.01) 源码快照的 unified diff
+# 生成日期：2026-12-26
+# 说明：仅用于 review 我们改了什么。实际使用请用 overlay/ 下的完整文件覆盖（以 overlay 为准）。
+#       其中 stronghold_maa/agent/vision.py 另有 2 处上游"便携版脱敏文案"差异（非本次改动），
+#       main.py / alphaark_live.py 的改动全部为本次联机改造。
+#
+--- a/stronghold_maa/agent/main.py
++++ b/stronghold_maa/agent/main.py
+@@ -45,6 +45,7 @@
+     ACT_EQUIP_DPS,
+     ACT_EQUIP_TANK,
+     ACT_FREEZE,
++    ACT_PLACE_START,
+     ACT_REFRESH,
+     ACT_SELL_EQUIP,
+     ACT_SELL_START,
+@@ -57,7 +58,7 @@
+     resolve_data_dir,
+ )
+ from agent.strategy_catalog import STRATEGY_LABELS, format_strategy_label
+-from env import NON_ELITE_EQUIPS
++from env import BOARD_COLS, BOARD_ROWS, NON_ELITE_EQUIPS
+ from recruitment import TARGET_ITEMS, first_covenant, rank_recruitment_targets
+ from agent.coop_support import (
+     BLOODWOLF_SUPPORTED_SET,
+@@ -1163,8 +1164,10 @@
+             comp_key = (last_deploy[0], last_deploy[1]) if last_deploy is not None else None
+             now_comp = time.monotonic()
+             last_comp = getattr(self, "_facing_comp_cache", {})
+-            if facing and comp_key is not None and now_comp - last_comp.get(comp_key, 0.0) < 8.0:
+-                _safe_print(f"    [朝向补滑跳过] ({comp_key[0]},{comp_key[1]}) 8 秒内已补滑过一次，避免重复操作耗时")
++            # 2026-12-24 20:30 提速后同格两次操作可 <8s，8 秒节流会把新一次落格的补滑误跳（R4 镜匠(5,3)->(6,3) 曾因此失败）；
++            # 这里只保留「同一次操作内重扫」的 2 秒去抖。
++            if facing and comp_key is not None and now_comp - last_comp.get(comp_key, 0.0) < 2.0:
++                _safe_print(f"    [朝向补滑跳过] ({comp_key[0]},{comp_key[1]}) 2 秒内已补滑过一次，避免重复操作耗时")
+                 facing = False
+             if facing and last_deploy is not None and self._packet_facing_confirmed(last_deploy):
+                 _safe_print(f"    [朝向已确认] 抓包棋盘 {last_deploy[:2]} 已是「{last_deploy[2]}」朝向，跳过补滑")
+@@ -1798,7 +1801,9 @@
+                     shop_expanded=True, label=f"源格空位复核{source}",
+                     avoid_cells=set(after.scores) | self.owner.occupied_board_cells | {actual},
+                 )
+-                if rd_src is None or rd_src.panel_opened is not False or rd_src.name:
++                if rd_src is None or rd_src.name:
++                    # 只认「读到了名字」= 原格还有干员；读不出名字（含 panel_opened 无法确证 False 的过渡帧）视作空位，
++                    # 否则过渡帧/头像昵称噪声会把换位判成失败 → 记录不更新 → 后面整回合卡死在旧棋盘上。
+                     self.pause(f"「{name}」换位后原格 {source} 仍有角色详情，未更改记录")
+             final_frame = self.frame()
+             final_scan = self._grid_frame(final_frame)
+@@ -1820,7 +1825,7 @@
+                         shop_expanded=True, label=f"源格空位复核{source}",
+                         avoid_cells=set(final_scan.scores) | self.owner.occupied_board_cells | {actual},
+                     )
+-                    if rd_src is None or rd_src.panel_opened is not False or rd_src.name:
++                    if rd_src is None or rd_src.name:
+                         self.pause(f"「{name}」换位后原格 {source} 仍有角色详情，未更改记录")
+                     source_final_verified_empty = True
+                     final_frame = self.frame()
+@@ -1936,7 +1941,7 @@
+         "auto_pick_reward": True,
+         "auto_pick_strategy": True,
+         "click_inspect_uncertain": True,
+-        "board_verify_mode": BOARD_VERIFY_MODE_FULL,
++        "board_verify_mode": BOARD_VERIFY_MODE_HIGH_RISK,
+         "equip_priority_ops": [],
+         "pending_commands": [],
+     }
+@@ -2060,12 +2065,21 @@
+         self._last_observed_question_only: bool = False
+         self._force_continue_round: int | str | None = None
+         self._force_continue_hits: int = 0
++        # 本回合因异常被屏蔽的动作类（只在同一回合内有效）：重进本回合时跳过它们，继续花钱/部署，
++        # 而不是把整回合资金作废直接「准备就绪」。
++        self._force_blocked_actions: set[int] = set()
++        self._force_blocked_round: int | str | None = None
+         self._pending_round_glitch: int | None = None
+         self._pending_round_glitch_hits: int = 0
+         self._preset_reader = PresetStoreReader(self._preset_path)
+         self._last_preview_ts: float = 0.0
+         self._last_state_dump_ts: float = 0.0
+         self._last_wait_log_ts: float = 0.0
++        # 卡死看门狗：连续停在既非休整也非战斗、且 OCR 文字不变的未知画面时累计同一签名持续时间。
++        self._wait_stuck_sig: tuple[Any, ...] | None = None
++        self._wait_stuck_since: float = 0.0
++        self._wait_stuck_stage: int = 0
++        self._wait_stuck_last_restart: float = -1e9
+         self._last_pause_log_ts: float = 0.0
+         self._skip_shop_requested: bool = False
+         self._unattended = False
+@@ -7134,7 +7148,7 @@
+                     state["auto_pick_reward"] = bool(raw.get("auto_pick_reward", True))
+                     state["auto_pick_strategy"] = bool(raw.get("auto_pick_strategy", True))
+                     state["click_inspect_uncertain"] = bool(raw.get("click_inspect_uncertain", True))
+-                    state["board_verify_mode"] = normalize_board_verify_mode(raw.get("board_verify_mode"))
++                    state["board_verify_mode"] = normalize_board_verify_mode(raw.get("board_verify_mode", BOARD_VERIFY_MODE_HIGH_RISK))
+                     pri = raw.get("equip_priority_ops")
+                     if isinstance(pri, list):
+                         state["equip_priority_ops"] = [str(x).strip() for x in pri if str(x).strip()]
+@@ -7235,6 +7249,20 @@
+                 before_image=before,
+                 expected_kind=expected_kind,
+             )
++            if not reading.name:
++                # 详情栏首帧可能被出场动画/过渡帧遮住：稍等再补读一帧，降低「偶发读不出名字」的概率。
++                actor._sleep(200)
++                after2 = controller.post_screencap().wait().get()
++                if after2 is not None and getattr(after2, "size", 0):
++                    self._save_live_preview(after2, min_interval=0.0)
++                    reading2 = self.vision.read_detail_panel(
++                        context,
++                        after2,
++                        before_image=before,
++                        expected_kind=expected_kind,
++                    )
++                    if reading2.name:
++                        reading = reading2
+         except Exception as exc:
+             _safe_print(f"  [详情查名异常] {label or '目标'} 解析失败，已安全关闭详情栏并降级: {exc}")
+             reading = DetailPanelReading(name=None, kind=None, confidence=0.0)
+@@ -7295,7 +7323,10 @@
+         elif reading.kind == "terrain_platform":
+             _safe_print(f"  [详情查名] {label or '目标'} -> 空地平台装置（射击台/可部署空位）")
+         else:
+-            _safe_print(f"  [详情查名] {label or '目标'} 未从详情栏解析出官方名（职能倾向={role_cn}）")
++            _safe_print(
++                f"  [详情查名] {label or '目标'} 未从详情栏解析出官方名（职能倾向={role_cn}）"
++                f" panel_opened={reading.panel_opened} raw={reading.raw_text[:160]!r}"
++            )
+         return reading
+ 
+     def _sync_detail_reading_equips(
+@@ -10630,6 +10661,7 @@
+         self._pending_round_glitch = None
+         self._pending_round_glitch_hits = 0
+         self._resume_board = None
++        self._resume_read_memo = {}
+         self._skip_shop_requested = False
+         self._finish_only_round = None
+         self._alpha_ready_submitted_round = None
+@@ -10660,6 +10692,10 @@
+         self._last_hand_advice = None
+         self._exusiai_mood = "idle"
+         self._advisor_advice_cache = None
++        self._force_continue_round = None
++        self._force_continue_hits = 0
++        self._force_blocked_actions = set()
++        self._force_blocked_round = None
+         for br in self._brains.values():
+             br.reset_for_new_match()
+ 
+@@ -12066,19 +12102,53 @@
+         slots, bag = inventory(frame)
+         avoid = set(candidates) | self.occupied_board_cells
+ 
++        # 续局重建跨「强制继续」重试的读名备忘：重建一被 _pause_for_verification 打断就整轮重来，
++        # 每次都要重新点 7~8 个格子，单格 OCR 偶发读不出名（约 10~20%）时整轮成功率只有三成，
++        # 连挂 3 次就被迫「准备就绪」白扔整回合资金（12-26 09:44 R7/R8/R9 实机连演三次）。
++        # 同回合、同人口下已确认的读名结果缓存在这里，重试只补读还没确认的格子。
++        resume_memo_key = (self._state_round_token(st), remaining)
++        resume_memo: dict[Any, Any] = getattr(self, "_resume_read_memo", None)
++        if not isinstance(resume_memo, dict) or resume_memo.get("_key") != resume_memo_key:
++            resume_memo = {"_key": resume_memo_key}
++            self._resume_read_memo = resume_memo
++
++        def resume_reading_ok(rd, kind):
++            if kind == "equipment":
++                return (rd.kind == "equipment" and rd.name in brain.env.catalog.equipments
++                        and rd.confidence >= 0.80 and rd.panel_opened is not False)
++            if rd.kind == "summon" and rd.name and rd.confidence >= 0.75:
++                return True
++            return (rd.kind == "operator" and rd.name in brain.env.catalog.operators
++                    and rd.confidence >= 0.80 and rd.panel_opened is not False)
++
+         def inspect(pt, label, kind="operator"):
+             nonlocal frame
++            try:
++                memo_k = (kind, int(round(float(pt.x))), int(round(float(pt.y))))
++            except Exception:
++                memo_k = None
++            if memo_k is not None and memo_k in resume_memo:
++                return resume_memo[memo_k]
+             self._check_auto_input("click_inspect_uncertain")
+             rd = self.inspect_point_via_detail(
+                 context, controller, actor, pt, expected_kind=kind, before_image=frame,
+                 shop_expanded=True, label=label, avoid_cells=avoid,
+             )
+             frame, _ = fresh()
++            if memo_k is not None and resume_reading_ok(rd, kind):
++                resume_memo[memo_k] = rd
+             return rd
+ 
+         def unit(rd, label, *, point=None):
+-            if (rd.kind != "operator" or rd.name not in brain.env.catalog.operators
+-                    or rd.confidence < 0.80 or rd.panel_opened is False):
++            # 读名偶发失败（OCR 把美术字读成乱码）时，同格再补点两次；仍不行才交给强制继续重试。
++            for attempt in range(3):
++                if resume_reading_ok(rd, "operator") and (rd.elite is not None or point is None or attempt >= 2):
++                    break
++                if point is None or attempt >= 2:
++                    break
++                actor._sleep(160)
++                rd = inspect(point, f"{label}复核")
++            if not resume_reading_ok(rd, "operator"):
+                 self._pause_for_verification(f"续局无法确认{label}的干员，保留原记忆")
+             if rd.elite is None and point is not None:
+                 actor._sleep(120)
+@@ -12212,6 +12282,7 @@
+         self._last_rem_deploy_corrected = remaining
+         self._last_live_state = final
+         self._resume_board = None
++        self._resume_read_memo = {}
+         _safe_print(f"[续局重建完成] 场上 {len(rows)}/{expected} 人，整备格={slots} 装备格={sorted(equipment)}，重新读屏后决策")
+         return True
+ 
+@@ -12835,6 +12906,183 @@
+             return "verify_ocr"
+         return "waiting_shop_open" if ready else "waiting_client_rest_ui"
+ 
++    def _restart_game_app(self) -> bool:
++        """用 MuMuManager（实例 0）关闭并重新拉起明日方舟；找不到 MuMuManager 时退回 adb am。"""
++        import shutil
++        import subprocess
++
++        pkg = "com.hypergryph.arknights.bilibili"
++        creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
++        candidates = [
++            os.environ.get("MUMU_MANAGER_PATH", ""),
++            r"D:\Program Files\Netease\MuMu\nx_main\MuMuManager.exe",
++            r"C:\Program Files\Netease\MuMuPlayer-12.0\shell\MuMuManager.exe",
++            r"C:\Program Files\Netease\MuMu Player 12\shell\MuMuManager.exe",
++        ]
++        mm = next((c for c in candidates if c and Path(c).is_file()), "") or (shutil.which("MuMuManager") or "")
++        try:
++            if mm:
++                subprocess.run(
++                    [mm, "control", "-v", "0", "app", "close", "-pkg", pkg],
++                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False, creationflags=creation,
++                )
++                time.sleep(2.0)
++                r = subprocess.run(
++                    [mm, "control", "-v", "0", "app", "launch", "-pkg", pkg],
++                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False, creationflags=creation,
++                )
++                return r.returncode == 0
++            from agent import generic_adb
++
++            adb = shutil.which("adb") or generic_adb._running_windows_adb()
++            if not adb:
++                return False
++            for args in (("am", "force-stop", pkg), ("am", "start", "-n", f"{pkg}/com.u8.sdk.U8UnityContext")):
++                subprocess.run(
++                    [adb, "-s", "127.0.0.1:16384", "shell", *args],
++                    stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False, creationflags=creation,
++                )
++                time.sleep(2.0)
++            return True
++        except Exception as exc:
++            _safe_print(f"[卡死看门狗] 重启游戏异常：{exc}")
++            return False
++
++    def _boot_screen_tap(self, context: Any, image: Any, st: Any) -> bool:
++        """重启游戏后停在 START / 加载 tips 画面（右上角挂「适龄提示 CADPA」徽标）：点屏幕下方黄色菱形继续。
++
++        12-26 10:06 看门狗第一次实机重启后，游戏停在 START 画面（1600x900 下菱形约 (800,848)
++        → 1280x720 下 (640,678)），脚本不认识就一直干等；这里自动补点推进登录。
++        """
++        if context is None or image is None:
++            return False
++        raw_ready = str(getattr(st, "raw_ready", "") or "")
++        if not ("适龄" in raw_ready or "CADPA" in raw_ready.upper()):
++            return False
++        try:
++            h, w = int(image.shape[0]), int(image.shape[1])
++        except Exception:
++            return False
++        now = time.monotonic()
++        if now - float(getattr(self, "_boot_tap_last_ts", 0.0) or 0.0) < 2.5:
++            return False
++        ctrl = getattr(getattr(context, "tasker", None), "controller", None)
++        if ctrl is None:
++            return False
++        self._boot_tap_last_ts = now
++        from agent.geometry import PixelPoint
++        actor = NativeMaaActions(
++            ctrl, self.geo, w, h, ui_scale=1.0, prefer_hotkeys=False, before_input=self._check_auto_input,
++        )
++        pt = PixelPoint(int(w * 0.5), int(h * 0.941))
++        actor.click(pt, "启动/加载画面·点击继续")
++        _safe_print(f"[启动画面] 检测到标题/加载画面（{raw_ready}），已点屏幕下方 @({pt.x},{pt.y}) 推进进游戏")
++        return True
++
++    def _afk_popup_guard(self, context: Any, image: Any, st: Any) -> bool:
++        """联机「当前多回合无操作，即将离开模拟」挂机警告弹窗 → 点「确认」留在局内。
++
++        12-25 夜 R12 之后卡了 9.7 小时的「顶部横幅=ROE/RO」未知画面就是它：背景压暗糊掉、黑底白字提示
++        「当前多回合无操作，即将离开模拟」+ 底部红条「确认」(1600x900 下约 (800,610)，1280x720 下 (640,488))。
++        状态识别既不是战斗也不是休整，等待循环会一直空转，直到被系统踢出模拟（还吃禁赛）。
++        """
++        if context is None or image is None:
++            return False
++        if bool(getattr(st, "is_battle", False)) or bool(getattr(st, "is_rest_phase", False)):
++            return False
++        try:
++            h, w = int(image.shape[0]), int(image.shape[1])
++        except Exception:
++            return False
++        now = time.monotonic()
++        if now - float(getattr(self, "_afk_guard_last_probe", 0.0) or 0.0) < 1.0:
++            return False
++        self._afk_guard_last_probe = now
++        from agent.vision import PixelRect
++        from agent.geometry import PixelPoint
++        try:
++            mid = PixelRect(0, int(round(h * 0.36)), w, int(round(h * 0.16)))
++            boxes = self.vision._run_ocr(context, image, mid)
++        except Exception:
++            return False
++        text = "".join(str(getattr(b, "text", "") or "") for b in boxes).replace(" ", "")
++        # 「当前多回合无操作，即将离开模拟」与处罚弹窗「检测到多次违规行为，将限制联合模拟的使用」同款版式。
++        if not any(tok in text for tok in ("无操作", "离开模拟", "多回合", "违规", "限制联合模拟")):
++            return False
++        ctrl = getattr(getattr(context, "tasker", None), "controller", None)
++        if ctrl is None:
++            return False
++        pt = PixelPoint(int(round(w * 0.5)), int(round(h * 0.678)))
++        try:
++            bar = PixelRect(0, int(round(h * 0.60)), w, int(round(h * 0.16)))
++            for b in self.vision._run_ocr(context, image, bar):
++                if "确认" in str(getattr(b, "text", "") or ""):
++                    pt = PixelPoint(int(round(float(b.cx))), int(round(float(b.cy))))
++                    break
++        except Exception:
++            pass
++        actor = NativeMaaActions(
++            ctrl, self.geo, w, h, ui_scale=1.0, prefer_hotkeys=False, before_input=self._check_auto_input,
++        )
++        actor.click(pt, "挂机警告弹窗·确认")
++        _safe_print(f"[挂机弹窗] 检测到「多回合无操作，即将离开模拟」，已点确认 @({pt.x},{pt.y}) 留在局内")
++        self._wait_stuck_sig = None
++        self._wait_stuck_since = 0.0
++        self._wait_stuck_stage = 0
++        return True
++
++    def _stuck_watchdog(self, image: Any, st: Any, hit: bool) -> None:
++        """等待期间长时间停在既非休整也非战斗的未知画面（OCR 文字签名不变）→ 兜底重启游戏。
++
++        12-25 夜实机：R12 战斗后画面停在 OCR 读成「顶部横幅=ROE / 右上按钮=O」的未知界面
++        （is_battle=False/is_rest_phase=False），等待循环空转了 9.7 小时；直到 09:28 游戏自己回到标题页，
++        自动开局流程（数据同步→……→断线重连→结算→返回主页）才接上。这里在同样情形下主动用
++        MuMuManager 关掉再拉起游戏，让同一条自动开局流程接管。5 分钟先告警存图，7 分钟才动手。
++        """
++        if hit or bool(getattr(st, "is_battle", False)) or bool(getattr(st, "is_rest_phase", False)):
++            self._wait_stuck_sig = None
++            self._wait_stuck_since = 0.0
++            self._wait_stuck_stage = 0
++            return
++        try:
++            if self._resolve_play_mode() != PLAY_MODE_COOP:
++                return
++        except Exception:
++            return
++        sig = (
++            str(getattr(st, "raw_banner", "") or ""),
++            str(getattr(st, "raw_ready", "") or ""),
++            getattr(st, "round_num", None),
++        )
++        now = time.monotonic()
++        if sig != self._wait_stuck_sig:
++            self._wait_stuck_sig = sig
++            self._wait_stuck_since = now
++            self._wait_stuck_stage = 0
++            return
++        elapsed = now - self._wait_stuck_since
++        if self._wait_stuck_stage == 0 and elapsed >= 300.0:
++            self._wait_stuck_stage = 1
++            dumped = None
++            try:
++                if image is not None:
++                    dumped = self._dump_debug_image(image, f"stuck_{int(time.time())}")
++            except Exception:
++                dumped = None
++            _safe_print(
++                f"[卡死看门狗] 未知画面已持续 {int(elapsed)}s（顶部横幅={sig[0]!r} 右上按钮={sig[1]!r} 回合={sig[2]}），"
++                f"已保存截图 {dumped}；到 420s 仍未变化将重启游戏"
++            )
++            return
++        if self._wait_stuck_stage == 1 and elapsed >= 420.0:
++            if now - self._wait_stuck_last_restart < 600.0:
++                return  # 10 分钟内刚重启过，不连环重启
++            self._wait_stuck_stage = 2
++            self._wait_stuck_last_restart = now
++            _safe_print("[卡死看门狗] 未知画面超过 7 分钟没变化，重启明日方舟（MuMuManager 关掉再拉起），交给自动开局流程接管")
++            ok = self._restart_game_app()
++            _safe_print(f"[卡死看门狗] 重启游戏{'已发出' if ok else '失败（未找到 MuMuManager / adb）'}")
++
+     def check_rest_phase(self, context: Any, image: Any) -> tuple[bool, dict[str, Any]]:
+         is_coop = self._resolve_play_mode() == PLAY_MODE_COOP
+         self._save_live_preview(image, min_interval=COOP_PREVIEW_MIN_INTERVAL_SEC if is_coop else 1.2)
+@@ -12905,6 +13153,18 @@
+                 self._maybe_unlock_override_on_round(st.round_num, None)
+             self._reconcile_live_state_with_locks(st, None)
+         self._last_live_state = st
++        try:
++            self._boot_screen_tap(context, image, st)
++        except Exception:
++            pass
++        try:
++            self._afk_popup_guard(context, image, st)
++        except Exception:
++            pass
++        try:
++            self._stuck_watchdog(image, st, hit)
++        except Exception:
++            pass
+         self._save_ai_memory_snapshot(phase="发现休整期" if hit else "等待休整期", min_interval=0.8 if is_coop else 1.5)
+         if not hit and context is not None:
+             now = time.monotonic()
+@@ -13399,7 +13659,8 @@
+                         pass
+                 if self._is_force_continue():
+                     return self._handle_force_continue_turn_error(
+-                        context, controller, cfg, engine=engine, reason=str(exc)
++                        context, controller, cfg, engine=engine, reason=str(exc),
++                        alpha=getattr(self, "_active_alpha_turn", None),
+                     )
+                 self._pause_for_verification(f"{engine} 已停止操作。{exc}", require_takeover=True)
+             finally:
+@@ -13528,6 +13789,154 @@
+             "clicked": True,
+         }
+ 
++    def _force_blocked_ids_for_alpha_choice(self, alpha: Any) -> set[int]:
++        """把 AlphaArk 刚失败的那一步（alpha._last_choice）映射成本回合要屏蔽的动作 id。"""
++        choice = getattr(alpha, "_last_choice", None) if alpha is not None else None
++        if choice is None:
++            return set()
++        kind = str(getattr(choice, "kind", "") or "")
++        raw = getattr(choice, "raw", None) or {}
++        if kind == "equip":
++            return {ACT_EQUIP_DPS, ACT_EQUIP_TANK}
++        if kind in ("buy", "offer"):
++            slot = getattr(choice, "slot", None)
++            if slot is None:
++                slot = raw.get("slot")
++            try:
++                slot = int(slot)
++            except (TypeError, ValueError):
++                return set()
++            return {ACT_BUY_START + slot} if 0 <= slot < 6 else set()
++        if kind == "level":
++            return {ACT_UPGRADE}
++        if kind == "refresh":
++            return {ACT_REFRESH}
++        if kind == "freeze":
++            return {ACT_FREEZE}
++        if kind == "field":
++            plan = getattr(choice, "placement", None) or {}
++            cell = plan.get("cell") or raw.get("cell")
++            try:
++                col, row = int(cell[0]), int(cell[1])
++            except (TypeError, ValueError, IndexError):
++                return set()
++            if 0 <= col < BOARD_COLS and 0 <= row < BOARD_ROWS:
++                return {ACT_PLACE_START + row * BOARD_COLS + col}
++        return set()
++
++    def _coop_leave_dead_spectate(self, context: Any, controller: Any, cfg: dict[str, Any], *, ui_scale: float = 1.0) -> bool:
++        """联机阵亡后留场观战 → 自动退出，回到联合模拟大厅准备下一局。
++
++        12-25 22:15 实机取证（手动走通）：
++          - 阵亡后画面仍是「回合 N 休息一下」的休整横幅（is_rest_phase=True），但右上角
++            没有「准备就绪」按钮、商店收成左侧三张小卡且右下角没有「展开」按钮，
++            「商店仍未展开或卡面和等级均不可读」会在同一回合里连报两次；
++          - 点左上角退出按钮 → 弹「将以当前回合进行结算，是否确认退出模拟？」→ 点「确认」
++            → 结算页「模拟中断 · 通过回合 N」→ 点右下「下一步」→ 回到联合模拟大厅。
++        安全性：未阵亡主动退出会被禁赛，所以这里只在「休整期 + 读不到准备就绪按钮」时才动手。
++        """
++        if context is None:
++            return False
++        try:
++            if self._resolve_play_mode(cfg) != PLAY_MODE_COOP:
++                return False
++        except Exception:
++            return False
++        from agent.geometry import PixelPoint, PixelRect
++
++        def _ocr(img, rect):
++            try:
++                boxes = self.vision._run_ocr(context, img, rect)
++            except Exception:
++                return ""
++            return "".join(str(getattr(b, "text", "") or "").replace(" ", "") for b in boxes)
++
++        def _frame():
++            f = controller.post_screencap().wait().get()
++            if f is None or not getattr(f, "size", 0):
++                return None
++            return f
++
++        img = _frame()
++        if img is None:
++            return False
++        h, w = img.shape[:2]
++        try:
++            st = self.read_live_state(context, img, read_shop=False, controls_only=True, k=ui_scale)
++        except Exception:
++            return False
++        if not bool(getattr(st, "is_rest_phase", False)) or bool(getattr(st, "is_battle", False)):
++            return False
++        ready_txt = str(getattr(st, "raw_ready", "") or "")
++        if any(t in ready_txt for t in ("准备", "就绪")):
++            return False
++
++        actor = NativeMaaActions(
++            controller, self.geo, w, h, ui_scale=ui_scale,
++            prefer_hotkeys=False, before_input=self._check_auto_input,
++        )
++        sx, sy = w / 1280.0, h / 720.0
++
++        def _P(x, y):
++            return PixelPoint(int(round(x * sx)), int(round(y * sy)))
++
++        # 1) 左上角退出按钮 → 等「确认退出模拟」弹窗
++        dialog_ok = False
++        for _attempt in range(2):
++            actor.click(_P(56, 52), "联机阵亡观战·点左上角退出")
++            actor._sleep(900)
++            img2 = _frame()
++            if img2 is None:
++                break
++            txt = _ocr(img2, PixelRect(int(320 * sx), int(270 * sy), int(660 * sx), int(110 * sy)))
++            if ("退出模拟" in txt) or ("结算" in txt) or ("确认退出" in txt):
++                dialog_ok = True
++                break
++        if not dialog_ok:
++            _safe_print("[联机阵亡] 点左上角退出后没看到「确认退出模拟」弹窗，本次不退出（避免误退被禁赛）")
++            return False
++        # 2) 点「确认」→ 等结算页
++        actor.click(_P(960, 482), "联机阵亡观战·确认退出模拟")
++        actor._sleep(2600)
++        res_label = "未识别"
++        for _ in range(4):
++            img3 = _frame()
++            if img3 is not None:
++                res_label = self._read_settlement_result(context, img3)
++                if res_label != "未识别":
++                    break
++            actor._sleep(700)
++        # 3) 结算页右下「下一步」→ 大厅
++        clicked_next = False
++        for _ in range(5):
++            img4 = _frame()
++            if img4 is None:
++                break
++            txt4 = _ocr(img4, PixelRect(int(960 * sx), int(610 * sy), int(310 * sx), int(110 * sy)))
++            if "下一步" in txt4:
++                actor.click(_P(1124, 665), "联机阵亡观战·结算页下一步")
++                clicked_next = True
++                actor._sleep(2000)
++                break
++            actor._sleep(600)
++        _safe_print(
++            f"[联机阵亡] 已退出阵亡观战：结算={res_label}，结算页「下一步」={'已点' if clicked_next else '未找到'}，"
++            "回大厅后交给 同盟模拟→创建同盟→开始搜寻 开下一局"
++        )
++        # 4) 记账 + 清本局状态（与 execute_match_flow 结算步一致），交给主循环重开下一局
++        try:
++            self._matches_finished += 1
++            self._match_results.append(res_label)
++            self.reset_match_state()
++            self._match_settled = True
++            self._force_continue_round = None
++            self._force_continue_hits = 0
++            self._force_blocked_actions = set()
++            self._force_blocked_round = None
++        except Exception:
++            pass
++        return True
++
+     def _handle_force_continue_turn_error(
+         self,
+         context: Any,
+@@ -13536,6 +13945,7 @@
+         *,
+         engine: str,
+         reason: str,
++        alpha: Any = None,
+     ) -> dict[str, Any]:
+         """关闭安全遮罩模式下，AlphaArk / 模型回合异常的渐进式强制继续处理器。"""
+         scale = float(cfg.get("ui_scale", 1.0))
+@@ -13543,10 +13953,26 @@
+         if cur_round != self._force_continue_round:
+             self._force_continue_round = cur_round
+             self._force_continue_hits = 0
++            self._force_blocked_actions = set()
++            self._force_blocked_round = cur_round
+         self._force_continue_hits += 1
+         hit = self._force_continue_hits
+ 
+-        if hit == 1:
++        # 失败的那一步：本回合内屏蔽同一动作类，重进本回合后模型改做别的动作（买/升本/部署…）；
++        # 不再一遇障就把整回合资金作废、直接「准备就绪」。
++        failed_ids = self._force_blocked_ids_for_alpha_choice(alpha)
++        fresh_ids = set(failed_ids) - set(self._force_blocked_actions)
++        if failed_ids:
++            self._force_blocked_actions |= failed_ids
++        # 刷新/冻结的挂起收据（_alpha_pending_shop）在强更后还挂着：重进回合会立刻再抛同一个
++        # 「刷新后未确认扣款」，直到 hit 3 把整回合强点就绪（12-25 22:33 R9 实机，白扔 11 金）。
++        # 该动作既然已屏蔽，就把挂起收据清掉，让重试只做别的动作。
++        if failed_ids & {ACT_REFRESH, ACT_FREEZE}:
++            self._alpha_pending_shop = None
++
++        # 归不到具体动作的异常（摆位重排/自动对账途中）多给一次重读机会：12-25 实机里 2 次都是
++        # 「源格空位复核读成玩家昵称 Miss.Christine」这类过渡帧噪声，第 2 次硬发送就绪 = 白扔整回合。
++        if hit == 1 or (fresh_ids and hit <= 5) or (not failed_ids and hit <= 2):
+             frame = controller.post_screencap().wait().get()
+             cleared: list[str] = []
+             gestures = 0
+@@ -13558,15 +13984,32 @@
+                 )
+                 cleared = self._clear_screen_overlays_for_force_continue(context, controller, actor, frame, scale)
+                 gestures = len(actor.history)
+-            _safe_print(
+-                f"[强制继续] {engine} 本回合第 1 次遇障（{reason}），已清理遮罩={cleared or ['无']}，不暂停直接重读继续"
+-            )
++            if failed_ids:
++                _safe_print(
++                    f"[强制继续] {engine} 本回合第 {hit} 次遇障（{reason}），已清遮罩={cleared or ['无']}；"
++                    f"已屏蔽失败动作 {sorted(failed_ids)}（本回合第 {hit}/5 次），"
++                    "不暂停、不跳过本回合，重读后继续花钱与部署"
++                )
++            else:
++                _safe_print(
++                    f"[强制继续] {engine} 本回合第 {hit} 次遇障（{reason}），已清理遮罩={cleared or ['无']}，不暂停直接重读继续"
++                )
+             return {
+                 "actions": ["强制继续·清遮罩重试"],
+                 "gestures": gestures,
+                 "recovery": True,
+                 "force_continued": True,
+                 "clicked": bool(cleared),
++            }
++        if "商店仍未展开" in reason and self._coop_leave_dead_spectate(
++            context, controller, cfg, ui_scale=scale
++        ):
++            return {
++                "actions": ["联机阵亡·退出观战"],
++                "gestures": 0,
++                "recovery": True,
++                "force_continued": True,
++                "clicked": True,
+             }
+         return self._force_submit_ready_continue(context, controller, cfg, reason=f"{engine}: {reason}")
+ 
+@@ -13946,6 +14389,7 @@
+             from agent.alphaark_live import AlphaArkTurn
+             from agent.alphaark_runtime import AlphaArkError
+             alpha = AlphaArkTurn(self, brain, context, controller, ui_scale, actions_taken)
++            self._active_alpha_turn = alpha
+             alpha_error_cls = AlphaArkError
+             raw_max_act = cfg.get("max_actions_per_round")
+             if raw_max_act is None or int(raw_max_act) == 28:
+@@ -13961,7 +14405,8 @@
+         stale_count = 0
+         paused_mid_turn = False
+         # 实机没有可靠的卖装备手势。其他跳过的动作在本次采购内临时屏蔽。
+-        blocked_actions: set[int] = {ACT_SELL_EQUIP}
++        # 本回合因异常被屏蔽的动作类（_force_blocked_actions）也并入，避免重进本回合又撞同一个异常。
++        blocked_actions: set[int] = {ACT_SELL_EQUIP} | set(self._force_blocked_actions)
+         equip_actions = {ACT_EQUIP_DPS, ACT_EQUIP_TANK}
+         bench_sales = set(range(ACT_SELL_START, ACT_SELL_START + 10))
+         upgrade_check: dict[str, Any] | None = None
+@@ -14148,6 +14593,15 @@
+                 raise _AutoInputStopped("休整中途终局标记变化，停止交易并重新确认回合")
+             if turn_round_anchor is None and self._finish_only_round is None:
+                 self._remember_observed_round(st)
++                # 强更屏蔽的动作只在同一回合内有效：进入新一轮休整必须解除，否则「buy 卡位 #N 已屏蔽」
++                # 会因为只有再次触发强更才清空而泄漏到后续回合（12-25 实机 R5→R6 出现过）。
++                _tok_now = self._current_round_token()
++                if _tok_now is not None and self._force_continue_round != _tok_now:
++                    if self._force_blocked_actions:
++                        blocked_actions.difference_update(self._force_blocked_actions)
++                    self._force_blocked_actions = set()
++                    self._force_continue_round = None
++                    self._force_continue_hits = 0
+             if (self._unattended and not cleared_selection and pending_purchase is None
+                     and st.in_promo_pick and not st.is_battle and st.round_num):
+                 selected = self.vision.selected_shop_slot(image, ui_scale, context=context)
+@@ -16137,6 +16591,8 @@
+                 ready_round = self._state_round_token(last_state)
+                 if auto_ready and not dry_run and ready_round and not self.read_manual_control()["paused"]:
+                     self._alpha_ready_submitted_round = ready_round
++                    # 本回合正常收尾，解除异常屏蔽，下一回合恢复正常可选动作。
++                    self._force_blocked_actions.clear()
+             elif not dry_run and not paused_mid_turn and entered_valid_rest:
+                 self._pause_for_verification(coop_budget_unended_reason or "AlphaArk 尚未给出结束指令，已停止本回合操作")
+             return alpha.result()
+--- a/stronghold_maa/agent/vision.py
++++ b/stronghold_maa/agent/vision.py
+@@ -250,7 +250,7 @@
+     "VI": 6, "Ⅵ": 6,
+ }
+ 
+-# 卫戍协议高频 OCR 视觉纠错表（融合 MaaAutoReverse & StrongholdAssistant 实机总结；注意勿加 明->盟 以免误伤 流明/赤刃明霄陈）
++# 卫戍协议高频 OCR 视觉纠错表（融合社区实机识别总结；注意勿加 明->盟 以免误伤 流明/赤刃明霄陈）
+ OCR_TEXT_CORRECTIONS: dict[str, str] = {
+     "铜": "锏",
+     "湖": "溯",
+@@ -2797,6 +2797,18 @@
+             cleaned = _clean_text(b.text)
+             if not cleaned:
+                 continue
++            # 联机模式左侧玩家列表（头像昵称 "Christine" 在 (20,308)-(92,330)、生命数值 x≈40、y≈279..470）
++            # 会被 left_roi 兜底扫描带进来，曾被模糊匹配成干员「Miss.Christine」(0.78)，把没读出名字的详情栏误判成有干员。
++            # 注意：干员/装备详情面板的标题美术字（如「伊桑」x=16,y=181）也在左侧靠上位置（y≈180），
++            # 绝不能按 y<250 整片过滤，否则真实干员名全部被滤掉（12-26 回归）。
++            # 只滤掉这条 cx<=70*scale 的玩家头像/生命值窄列：详情面板标题 cx≈40..150（按面板宽度可能更大），
++            # 但玩家昵称/生命数字都居中在 x≈20..92 这 72px 窄条内（cx<=56*scale）。
++            # 注意：这里必须按 1280x720 像素空间换算（px = w/1280），不能直接用 base_scale
++            # （base_scale 是 1920x1080 基准 → 1280x720 时只有 0.667，阈值会缩成 cx<=46.7/cy>=153，
++            #   把「伊桑」这种 cx≈40、cy≈195 的干员名整行滤掉，12-26 踩坑）。
++            px = w / 1280.0
++            if b.cx <= 70.0 * px and 230.0 * px <= b.cy <= 520.0 * px:
++                continue
+             if _is_covenant_badge_text(cleaned, all_cov_set, self.matcher.clean_to_entry):
+                 continue
+             is_title = _is_title_box(b)
+@@ -2833,6 +2845,13 @@
+             return bool(re.search(r"(?<![A-Za-z])(?:LV|Lv)\.?\s*\d+", text))
+ 
+         detail_hint = has_operator_tab or _has_detail_label_hint(joined_all)
++        try:
++            print(
++                f"  [详情raw_matches] n={len(raw_matches)} {[(b.text, b.x, b.y, b.w, b.h, round(b.score, 2), cn, cc, round(cf, 2), it) for b, cn, cc, cf, it in raw_matches][:24]}",
++                flush=True,
++            )
++        except Exception:
++            pass
+         candidates: list[tuple[float, str, str, float]] = []
+         for b, cname, ckind, conf, is_title in raw_matches:
+             if ckind == "operator" and len(_clean_text(cname)) <= 1:
+@@ -2883,6 +2902,16 @@
+         if candidates:
+             candidates.sort(key=lambda x: x[0], reverse=True)
+             _, best_name, best_kind, best_conf = candidates[0]
++            if best_conf < 0.90:
++                try:
++                    print(
++                        f"  [详情低置信调试] 候选={best_name!r} conf={best_conf:.2f} panel_open={panel_open} "
++                        f"left_confirmed={left_panel_confirmed} diff_roi={diff_roi} "
++                        f"boxes={[(b.text, b.x, b.y, b.w, b.h) for b in boxes][:60]}",
++                        flush=True,
++                    )
++                except Exception:
++                    pass
+             elite: int | None = None
+             level: int | None = None
+             equips: list[str] = []
+@@ -2900,6 +2929,14 @@
+                 panel_opened=True,
+                 level=level,
+             )
++        try:
++            print(
++                f"  [详情无候选调试] panel_open={panel_open} left_confirmed={left_panel_confirmed} diff_roi={diff_roi} "
++                f"text={joined_all[:150]!r} boxes={[(b.text, b.x, b.y, b.w, b.h) for b in boxes][:36]}",
++                flush=True,
++            )
++        except Exception:
++            pass
+         has_visual_frame = bool(img.size > 0 and (int(img.max()) - int(img.min())) >= 8)
+         # 空格上的待机动画也有帧差，且全屏兜底会扫到棋盘阶数牌（如 IV->LV）；
+         # 无左侧蓝血条时，只认真正落在变化区域 diff_roi 内的详情栏关键词，既防空格误报，又保留未识别弹窗的安全暂停。
+@@ -4279,7 +4316,7 @@
+         return None
+ 
+     def _load_covenant_digit_templates(self) -> list[tuple[int, np.ndarray]]:
+-        """仅从 self.data_dir 加载可选的 covenant_bar_digits.json（严禁运行时读取 StrongholdAssistant/ 目录）。"""
++        """仅从 self.data_dir 加载可选的 covenant_bar_digits.json（严禁运行时读取外部目录）。"""
+         if self._cov_digit_templates is not None:
+             return self._cov_digit_templates
+         templates: list[tuple[int, np.ndarray]] = []
+--- a/stronghold_maa/agent/alphaark_live.py
++++ b/stronghold_maa/agent/alphaark_live.py
+@@ -48,6 +48,8 @@
+         self._full_equip_targets: set[int] = set()
+         self._last_current_promo = False
+         self._placement_notes = []
++        # 最近一次 brain.decide 选出的动作；异常中断时上层据此屏蔽本回合的失败动作类。
++        self._last_choice = None
+ 
+     def result(self):
+         out = dict(engine=self.brain.active_engine_name, posture="alphaark",
+@@ -212,6 +214,16 @@
+ 
+     def _confirm(self, piece, *, item=False, sale=False):
+         rd = self._read(piece, item=item)
++        # 详情栏美术字偶发读不出名（name=None/置信度低）：12-26 R3/R4 的「云迹」复核连续撞上，
++        # 一次读失败就直接抛「身份与原格不一致」→ 强制继续 → 连挂两次把整回合跳过。同目标再补点两次再判。
++        want_kind = "equipment" if item else "operator"
++        for _retry in range(2):
++            if (rd is not None and rd.kind == want_kind and rd.name == piece["name"]
++                    and rd.panel_opened is not False and rd.confidence >= 0.80):
++                break
++            if hasattr(self.actor, "_sleep"):
++                self.actor._sleep(150)
++            rd = self._read(piece, item=item)
+         same_copies, same_has_elite = (0, False) if item else self._same_name_elite_context(piece["name"])
+         if (not item and rd is not None and rd.kind == "operator" and rd.name == piece["name"]
+                 and rd.panel_opened is not False and rd.confidence >= 0.80 and rd.elite is None
+@@ -550,6 +562,7 @@
+ 
+     def step(self, actor, st, img, locked, blocked, map_id, same_rest, *, preview=False):
+         self.actor, self.st, self.locked = actor, st, set(locked)
++        self._last_choice = None
+         self.deployment, self.same_rest = None, same_rest
+         self.st = self._verify_previous(st)
+         if self.st is not st:
+@@ -631,6 +644,7 @@
+             o._shop_inspect_status.pop(exc.slot, None)
+             _safe_print(f"  [卡价复核] {exc}，重新读取卡位 #{exc.slot}")
+             return Step()
++        self._last_choice = choice
+         decision = brain.last_decision
+         _safe_print(f"  [AlphaArk] R{seat.state['round']} {choice.label} | {decision['reason']} "
+                     f"| #{decision['rank']} logit={decision['logit']:.3f}")
